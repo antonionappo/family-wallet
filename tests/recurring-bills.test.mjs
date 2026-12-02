@@ -11,7 +11,7 @@ test('estimates average last three paid bills',()=>{const b={id:'a',variable_amo
 test('received amount overrides historical estimate',()=>{const b={id:'a',variable_amount:true,received_amount:210,amount:150,next_due_on:'2026-11-15'};assert.equal(estimate(b,[]),210)});
 test('future paid entries cannot influence current estimate',()=>{const b={id:'a',variable_amount:true,received_amount:null,amount:150,next_due_on:'2026-11-15'};assert.equal(estimate(b,[{recurring_id:'a',amount:999,occurred_on:'2026-12-15'}]),150)});
 test('already booked occurrence excluded from projection',()=>{const paid=[{recurring_id:'a',occurred_on:'2026-11-15'}];assert.equal(paid.some(m=>m.recurring_id==='a'&&m.occurred_on==='2026-11-15'),true)});
-test('UI uses history to avoid recurrence duplicate forecast',()=>{assert.match(source,/billHistory\.some\(m=>m\.recurring_id===r\.id&&m\.occurred_on===date\)/)});
+test('UI uses history to avoid recurrence duplicate forecast',()=>{assert.match(source,/items\.some\(m=>m\.recurring_id===r\.id&&m\.occurred_on===date\)/)});
 test('UI prevents booking unreceived variable bill',()=>{assert.match(source,/x\.variable_amount&&x\.received_amount===null/)});
 test('UI includes bimonthly option',()=>{assert.match(source,/<option value="bimonthly">Bimestrale<\/option>/)});
 
