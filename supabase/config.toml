@@ -1,0 +1,4 @@
+project_id = "family-wallet"
+
+[functions.automatic-movements]
+verify_jwt = false

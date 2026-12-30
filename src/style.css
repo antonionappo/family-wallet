@@ -46,3 +46,4 @@
 .quick-add-symbol{font-size:26px;line-height:1}
 @media(min-width:701px){.quick-add-backdrop{display:none}}
 #new-recurring-form{scroll-margin-top:24px}
+.integration-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.integration-actions label{display:flex;align-items:center;gap:6px}.integration-actions input[type=checkbox]{width:auto}.integration-device{padding:12px 0;border-bottom:1px solid #d5dfde}.integration-device small{margin-left:6px}

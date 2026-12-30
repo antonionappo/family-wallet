@@ -1,0 +1,75 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync,readdirSync} from 'node:fs';
+import {PGlite} from '@electric-sql/pglite';
+import {pgcrypto} from '@electric-sql/pglite/contrib/pgcrypto';
+
+// A fresh synthetic PostgreSQL instance; never uses a network or family data.
+const migrationDir=new URL('../supabase/migrations/',import.meta.url);
+const migration=readFileSync(new URL(readdirSync(migrationDir).find(x=>x.endsWith('_automatic_movements.sql')),migrationDir),'utf8');
+const ids={a:'00000000-0000-4000-8000-000000000001',b:'00000000-0000-4000-8000-000000000002',c:'00000000-0000-4000-8000-000000000003',f:'10000000-0000-4000-8000-000000000001',g:'10000000-0000-4000-8000-000000000002',w:'20000000-0000-4000-8000-000000000001',v:'20000000-0000-4000-8000-000000000002',pa:'30000000-0000-4000-8000-000000000001',pb:'30000000-0000-4000-8000-000000000002'};
+const {a,b,c,f,g,w,v,pa,pb}=ids;
+const base=`
+create role anon; create role authenticated; create role service_role bypassrls;
+create schema auth; create schema extensions; create schema private;
+create extension pgcrypto schema extensions;
+create table auth.users(id uuid primary key);
+create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('request.jwt.claim.sub',true),'')::uuid $$;
+create table public.families(id uuid primary key);
+create table public.family_members(family_id uuid references public.families,user_id uuid references auth.users,primary key(family_id,user_id));
+create table public.wallets(id uuid primary key,family_id uuid references public.families,visibility text not null,archived boolean default false);
+create table public.wallet_categories(id uuid primary key default gen_random_uuid(),family_id uuid references public.families,name text,archived boolean default false);
+create table public.family_people(id uuid primary key,family_id uuid references public.families,user_id uuid references auth.users,archived boolean default false);
+create table public.movements(id uuid primary key default gen_random_uuid(),wallet_id uuid not null references public.wallets,created_by uuid not null references auth.users,description text not null,amount numeric check(amount>0),kind text not null,category text not null,occurred_on date not null,spent_by uuid,family_person_id uuid,transfer_id uuid);
+create function private.is_family_member(fid uuid) returns boolean language sql stable security definer as $$select exists(select 1 from public.family_members where family_id=fid and user_id=auth.uid())$$;
+create function private.can_access_wallet(wid uuid) returns boolean language sql stable security definer as $$select exists(select 1 from public.wallets where id=wid and private.is_family_member(family_id))$$;
+alter table public.movements enable row level security;
+create policy read_m on public.movements for select to authenticated using(private.can_access_wallet(wallet_id));
+create policy update_m on public.movements for update to authenticated using(created_by=auth.uid() and private.can_access_wallet(wallet_id));
+create policy delete_m on public.movements for delete to authenticated using(created_by=auth.uid() and private.can_access_wallet(wallet_id));
+grant usage on schema auth,private,extensions to authenticated,service_role;
+grant all on all tables in schema public to service_role;
+grant select,update,delete on public.movements to authenticated;
+insert into auth.users values('${a}'),('${b}'),('${c}');
+insert into families values('${f}'),('${g}');
+insert into family_members values('${f}','${a}'),('${f}','${b}'),('${g}','${c}');
+insert into wallets values('${w}','${f}','family',false),('${v}','${g}','family',false);
+insert into wallet_categories(family_id,name) values('${f}','Altro'),('${f}','Alimentari'),('${g}','Altro');
+insert into family_people values('${pa}','${f}','${a}',false),('${pb}','${f}','${b}',false);
+`;
+
+test('transactional integration and RLS on synthetic PostgreSQL',async(t)=>{
+ const db=new PGlite({extensions:{pgcrypto}});t.after(()=>db.close());await db.exec(base);await db.exec(migration);
+ const as=async(uid,role='authenticated')=>{await db.exec('reset role');await db.query("select set_config('request.jwt.claim.sub',$1,false)",[uid||'']);await db.exec('set role '+role)};
+ const root=()=>db.exec('reset role');
+ const scalar=async(sql,params=[])=>Object.values((await db.query(sql,params)).rows[0])[0];
+ const device=async(uid,wallet)=>{await as(uid);return scalar('select public.create_integration_device($1,$2)',[wallet,'Synthetic iPhone'])};
+ const tokenA=await device(a,w),tokenA2=await device(a,w),tokenB=await device(b,w),tokenC=await device(c,v);
+ await assert.rejects(device(c,w));await as(a);await assert.rejects(db.query('select token_hash from public.integration_devices'));
+ const payload=(external_id,merchant='Synthetic shop')=>({source:'apple_pay',external_id,amount:45.04,currency:'EUR',merchant,card:'Unknown card',acquired_at:new Date().toISOString()});
+ const ingest=async(token,p)=>{await as('', 'service_role');return scalar('select public.ingest_automatic_movement($1,$2)',[token,JSON.stringify(p)])};
+ const p=payload('unique_transaction_0001');const first=await ingest(tokenA.token,p);assert.equal(first.code,'accepted');
+ assert.equal((await ingest(tokenA.token,p)).code,'duplicate');assert.equal((await ingest(tokenA2.token,p)).code,'duplicate');assert.equal((await ingest(tokenA.token,{...p,amount:45.05})).code,'id_conflict');
+ await root();assert.equal(Number(await scalar('select sum(amount) from movements')),45.04);
+ await as(a);assert.equal((await db.query('update movements set amount=9 returning id')).rows.length,0);await assert.rejects(db.query('select public.review_automatic_movement($1,$2)',[first.id,'confirm']));
+ await as(c);assert.equal((await db.query('select * from automatic_movements')).rows.length,0);await assert.rejects(db.query('select public.review_automatic_movement($1,$2)',[first.id,'discard']));
+ await as(b);assert.equal((await db.query('select * from automatic_movements')).rows.length,1);
+ const changes={wallet_id:w,description:'Synthetic groceries',amount:44,category:'Alimentari',occurred_on:new Date().toISOString().slice(0,10),spent_by:a,family_person_id:pa};
+ await assert.rejects(db.query('select public.review_automatic_movement($1,$2,$3)',[first.id,'confirm',JSON.stringify({...changes,wallet_id:v})]));
+ assert.equal(await scalar('select public.review_automatic_movement($1,$2,$3)',[first.id,'confirm',JSON.stringify(changes)]),true);
+ await root();assert.equal(Number(await scalar('select sum(amount) from movements')),44);assert.equal(Number(await scalar('select (original->>\'amount\')::numeric from automatic_movements')),45.04);
+ const second=await ingest(tokenA.token,payload('unique_transaction_0002'));assert.equal(second.code,'accepted');
+ const third=await ingest(tokenA.token,payload('unique_transaction_0003'));assert.equal(third.code,'accepted');
+ await as(b);assert.equal(await scalar('select public.confirm_automatic_movements($1)',[[second.id,third.id]]),2);
+ const unknown=await ingest(tokenB.token,payload('unique_transaction_0004','Unknown merchant'));assert.equal(unknown.code,'accepted');
+ await as(a);assert.equal(await scalar('select public.review_automatic_movement($1,$2)',[unknown.id,'discard']),true);
+ await root();assert.equal(Number(await scalar('select count(*) from movements')),3);assert.equal(await scalar('select status from automatic_movements where id=$1',[unknown.id]),'discarded');
+ assert.equal((await ingest(tokenB.token,{...payload('invalid_transaction_01'),currency:'USD'})).code,'invalid_payload');
+ await as(b);await scalar('select public.revoke_integration_device($1)',[tokenB.id]);assert.equal((await ingest(tokenB.token,payload('unique_transaction_0005'))).code,'invalid_token');
+ await root();await db.query('update integration_devices set expires_at=now()-interval \'1 day\' where id=$1',[tokenA.id]);assert.equal((await ingest(tokenA.token,payload('unique_transaction_0006'))).code,'invalid_token');
+ assert.equal((await ingest('fw_'+'0'.repeat(64),payload('unauthenticated_001'))).code,'invalid_token');
+ await root();await db.query('update integration_devices set window_start=now(),window_count=60 where id=$1',[tokenA2.id]);assert.equal((await ingest(tokenA2.token,payload('rate_limit_00000001'))).code,'rate_limited');
+ const other=await ingest(tokenC.token,payload('unique_transaction_0001'));assert.equal(other.code,'accepted');await as(a);assert.equal((await db.query('select * from automatic_movements')).rows.length,4);
+});
+
+test('automatic edit uses the existing entry form and not a second insert',()=>{const source=readFileSync(new URL('../src/main.tsx',import.meta.url),'utf8');assert.equal(source.match(/onSubmit=\{addMovement\}/g)?.length,1);assert.match(source,/if\(reviewId\)\{const \{error:e\}=await supabase.rpc\('review_automatic_movement'/);assert.match(source,/Salva e conferma/);assert.match(source,/Annulla modifica/);assert.match(source,/provvisori, già inclusi nel bilancio/);});
